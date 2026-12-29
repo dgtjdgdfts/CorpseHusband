@@ -4,10 +4,6 @@ local Players = game:GetService("Players")
 local LocalPlayer = Players.LocalPlayer
 local Char = LocalPlayer.Character
 local root = Char:FindFirstChild("HumanoidRootPart")
-LocalPlayer.CharacterAdded:Connect(function(newChar)
-    Char = newChar
-    root = newChar:WaitForChild("HumanoidRootPart")
-end)
 
 local doCaixa, doCozinha,  doEmpacotador, doFornecedor, doEntregador = false, false, false, false, false
 local Folder
@@ -24,12 +20,7 @@ local InvisibilidadeV = false
 local InvBool = true
 local CamV = 0
 local withoutFloor = false
-local refill_at, refill_end = 90, 99
-local WorkBusy = false -- true while Boxer/Delivery is moving the character
-local Delivered = 0
-local DeliverAt = 0
-local Running = true
-local BoxerText = "Boxer"
+local refill_at, refill_end
 local pizzaGroups = {}
 
 --cozinha
@@ -272,7 +263,7 @@ workspace.CDough.ChildAdded:Connect(function(pizza)
             task.wait()
              for _,o in next, workspace:WaitForChild("Ovens"):GetChildren() do
                  local bar = o:FindFirstChild('Door').Meter.SurfaceGui.ProgressBar.Bar
-                 if doCozinha and not WorkBusy and #Folder:GetChildren() <= 999 and o.IsOpen.Value==false and (o.IsCooking.Value==false or (Vector3.new(bar.ImageColor3.r,bar.ImageColor3.g,bar.ImageColor3.b)-Vector3.new(.871,.518,.224)).magnitude>.1) then
+                 if #Folder:GetChildren() <= 999 and o.IsOpen.Value==false and (o.IsCooking.Value==false or (Vector3.new(bar.ImageColor3.r,bar.ImageColor3.g,bar.ImageColor3.b)-Vector3.new(.871,.518,.224)).magnitude>.1) then
                     task.wait()
                      if (LocalPlayer.Character.HumanoidRootPart.Position-Vector3.new(45.32, 6.52, 48.81)).magnitude>9 then TP(CFrame.new(45.32, 6.52, 48.81))  task.wait(.4) end
                      if istpc then
@@ -533,8 +524,6 @@ do
     Sair.TextColor3 = Color3.fromRGB(254, 223, 128)
     Sair.TextSize = 14.000
     Sair.MouseButton1Click:Connect(function()
-        Running = false
-        doCaixa, doCozinha, doEmpacotador, doFornecedor, doEntregador = false, false, false, false, false
         Farm:Destroy()
     end)
 
@@ -1278,9 +1267,6 @@ do
     ID_4.Text = "0"
     ID_4.TextColor3 = Color3.fromRGB(254, 223, 128)
     ID_4.TextSize = 14.000
-    ID_4:GetPropertyChangedSignal("Text"):Connect(function()
-        DeliverAt = tonumber(ID_4.Text) or 0
-    end)
 
     Invisibilidade.Name = "Invisibilidade"
     Invisibilidade.Parent = Frame_Extra
@@ -1501,15 +1487,6 @@ do
         else
             doEmpacotador =  true
             Empacotador.TextColor3 = Color3.fromRGB(254, 223, 128)
-        end
-    end)
-
-    -- only this thread changes the Boxer button text (the farm thread may lose GUI permission)
-    task.spawn(function()
-        while Running do
-            if setthreadidentity then setthreadidentity(8) end
-            pcall(function() Empacotador.Text = BoxerText end)
-            task.wait(.3)
         end
     end)
 
@@ -1799,310 +1776,60 @@ end)
         end
     end
 end)
--- ===== Boxer + Delivery (work together) =====
--- Accounts Delivery may take pizzas from (your own Boxer accounts, edit if needed)
-local BoxerAccounts = {"123456789t16", "54suzandemirel54", "1234lukman12345"}
-local BOXER_CF = CFrame.new(62.74, 6.59, 9.48)
-local CONVEYOR_CF = CFrame.new(68.2, 4.4, -2.5, -1, 0, 0, 0, 1, 0, 0, 0, -1)
-local DEW_CF = CFrame.new(63, 4.9, -1, -1, 0, 0, 0, 1, 0, 0, 0, -1)
-local OpenName = nil -- unknown until YOU open one box by hand
-local openFails = 0
-local pizzaRetry = setmetatable({}, {__mode = "k"})
-local dewDone = setmetatable({}, {__mode = "k"})
+local pack_on = true
 
--- Open ONE box by hand: the remote the game uses for it is saved here.
-do
-    local env = getgenv()
-    env.__PizzaLearnOpen = function(name)
-        -- runs inside the game's own call, so only set variables here (no GUI)
-        OpenName = name
-        openFails = 0
-    end
-    if not env.__PizzaInvokeHooked then
-        env.__PizzaInvokeHooked = true
-        local oldInvoke = network.InvokeServer
-        network.InvokeServer = function(self, name, obj, ...)
-            if not env.__PizzaAutoOpen and typeof(obj) == "Instance" and obj.Name == "BoxClosed" then
-                env.__PizzaLearnOpen(name)
-            end
-            return oldInvoke(self, name, obj, ...)
+-- Boxer: open ONE box by hand, the remote the game uses for it is saved here
+local OpenBoxRemote = nil
+getgenv().__PizzaLearnOpen = function(name)
+    if OpenBoxRemote == nil then print("[Boxer] got the open box remote: " .. tostring(name)) end
+    OpenBoxRemote = name
+end
+if not getgenv().__PizzaInvokeHooked then
+    getgenv().__PizzaInvokeHooked = true
+    local oldInvoke = network.InvokeServer
+    network.InvokeServer = function(self, name, obj, ...)
+        if typeof(obj) == "Instance" and obj.Name == "BoxClosed" then
+            getgenv().__PizzaLearnOpen(name)
         end
+        return oldInvoke(self, name, obj, ...)
     end
 end
 
-local function character()
-    local c = LocalPlayer.Character
-    local r = c and c:FindFirstChild("HumanoidRootPart")
-    local h = c and c:FindFirstChildOfClass("Humanoid")
-    if r and h and h.Health > 0 then return c, r, h end
-end
-
-local function setJob(job)
-    if LocalPlayer.Team and LocalPlayer.Team.Name ~= job and LocalPlayer.Team.Name ~= "Manager" then
-        remote:FireServer("ChangeJob", job)
-        task.wait(.4)
-    end
-end
-
-local function waitFor(timeout, fn)
-    local t = os.clock()
-    repeat
-        local v = fn()
-        if v then return v end
-        task.wait(.05)
-    until os.clock() - t > timeout
-end
-
-local function isPizzaTool(t)
-    return t:IsA("Tool") and t:FindFirstChild("House") ~= nil and t:FindFirstChild("Handle") ~= nil
-end
-
-local function owned(t)
-    return t.Parent == LocalPlayer:FindFirstChild("Backpack") or (t.Parent ~= nil and t.Parent == LocalPlayer.Character)
-end
-
-local function myPizzas()
-    local list = {}
-    for _, c in ipairs({LocalPlayer.Character or false, LocalPlayer:FindFirstChild("Backpack") or false}) do
-        if c then
-            for _, t in ipairs(c:GetChildren()) do
-                if isPizzaTool(t) then table.insert(list, t) end
-            end
-        end
-    end
-    return list
-end
-
-local function freePizza()
-    for _, p in ipairs(workspace.BoxingRoom:GetChildren()) do
-        if p.Name == "Pizza" then return p end
-    end
-end
-
-local function emptyOpenBox()
-    for _, b in ipairs(workspace.AllBox:GetChildren()) do
-        if b.Name == "BoxOpen" and b:FindFirstChild("Pizza") and not b.Pizza.Value then return b end
-    end
-end
-
-local function closedBox()
-    for _, b in ipairs(workspace.AllBox:GetChildren()) do
-        if b.Name == "BoxClosed" and b:FindFirstChild("HasPizzaInside") and not b.HasPizzaInside.Value and not b:GetAttribute("WasClosed") then return b end
-    end
-end
-
-local function openBox()
-    local box = emptyOpenBox()
-    if box then return box end
-    local closed = closedBox()
-    if not closed or not OpenName then return end
-    task.spawn(function()
-        -- the flag only covers the synchronous part of our own call
-        getgenv().__PizzaAutoOpen = true
-        task.defer(function() getgenv().__PizzaAutoOpen = false end)
-        pcall(network.InvokeServer, network, OpenName, closed)
-    end)
-    box = waitFor(3, emptyOpenBox)
-    if box then
-        openFails = 0
+function OpenBox()
+    Box = workspace.AllBox:FindFirstChild("BoxOpen")
+    if Box then
+        Box.Name = "Box"
+        return Box
     else
-        openFails += 1
-if openFails >= 3 then
-            OpenName = nil -- remote stopped working: ask for a new hand-opened box
-            openFails = 0
-        end
-    end
-    return box
-end
-
-local function getSlicer()
-    local c, _, h = character()
-    if not c then return end
-    if c:FindFirstChild("Pizza Slicer") then return true end
-    if not LocalPlayer.Backpack:FindFirstChild("Pizza Slicer") then
-        local s = workspace.Drawer:FindFirstChild("Pizza Slicer")
-        if s then
-            s.ClickDetector.Detector:FireServer()
-            waitFor(2, function() return LocalPlayer.Backpack:FindFirstChild("Pizza Slicer") or c:FindFirstChild("Pizza Slicer") end)
-        end
-    end
-    local s = LocalPlayer.Backpack:FindFirstChild("Pizza Slicer")
-    if s then h:EquipTool(s) end
-    return waitFor(1, function() return c:FindFirstChild("Pizza Slicer") end) ~= nil
-end
-
-local function sendToConveyor()
-    for _, b in ipairs(workspace.AllBox:GetChildren()) do
-        if b.Name == "BoxClosed" and b:FindFirstChild("HasPizzaInside") and b.HasPizzaInside.Value then
-            network:FireServer("UpdateProperty", b, "Anchored", false)
-            network:FireServer("UpdateProperty", b, "CFrame", CONVEYOR_CF)
-        end
-    end
-end
-
-local function packOne()
-    local pizza = freePizza()
-    if not pizza then return false end
-    local box = openBox()
-    if not box then return false end
-    network:FireServer("UpdateProperty", pizza, "CFrame", box.CFrame * CFrame.new(0, -2, 0))
-    network:FireServer("UpdateProperty", box, "Anchored", true)
-    network:FireServer("AssignPizzaToBox", box, pizza)
-    if not waitFor(1.5, function() return box:FindFirstChild("Pizza") and box.Pizza.Value end) then return false end
-    if getSlicer() then
-        network:FireServer("SlicePizza", box, math.random(1, 50000))
-        waitFor(1, function() return not box.Parent or box.IsSliced.Value end)
-    end
-    network:FireServer("CloseBox", box)
-    waitFor(1.5, function() return box.Parent == nil end)
-    task.wait(.1)
-    sendToConveyor()
-    return true
-end
-
--- BOXER picks up the finished pizzas (they are called B1, B6, ... now, not "Tool")
-local function collectPizzas()
-    for _, t in ipairs(workspace:GetChildren()) do
-        if isPizzaTool(t) then
-            local _, r = character()
-            if not r then return end
-            if (r.Position - t.Handle.Position).Magnitude > 15 then
-                TP(CFrame.new(t.Handle.Position + Vector3.new(0, 3, 4)))
-                task.wait(.25)
-            end
-            network:FireServer("AddPizzaToBackpack", t)
-            waitFor(1, function() return t.Parent ~= workspace end)
-        end
-    end
-end
-
--- DELIVERY takes the pizzas out of the Boxer's backpack
-local function takeFromBoxers()
-    for _, name in ipairs(BoxerAccounts) do
-        local boxer = Players:FindFirstChild(name)
-        local bp = boxer and boxer ~= LocalPlayer and boxer:FindFirstChild("Backpack")
-        if bp and boxer.Team and boxer.Team.Name == "Pizza Boxer" then
-            for _, t in ipairs(bp:GetChildren()) do
-                if t:IsA("Tool") and t:FindFirstChild("House") then
-                    local _, r = character()
-                    local br = boxer.Character and boxer.Character:FindFirstChild("HumanoidRootPart")
-                    if not r then return end
-                    if br and (r.Position - br.Position).Magnitude > 15 then
-                        TP(br.CFrame * CFrame.new(0, 0, 4))
-                        task.wait(.25)
-                    end
-                    network:FireServer("AddPizzaToBackpack", t)
-                    waitFor(1, function() return t.Parent ~= bp end)
-                end
-            end
-        end
-    end
-end
-
-local function boxerStep()
-    local _, r = character()
-    if not r then return end
-    local dew
-    for _, d in ipairs(workspace.BoxingRoom:GetChildren()) do
-        if d.Name == "Dew" and (not dewDone[d] or os.clock() - dewDone[d] > 8) then dew = true break end
-    end
-    if not (dew or freePizza()) then
-        sendToConveyor()
-        collectPizzas()
-        return
-    end
-    if (r.Position - BOXER_CF.Position).Magnitude > 9 then
-        TP(BOXER_CF)
-        task.wait(.4)
-    end
-    setJob("Pizza Boxer")
-    for _, d in ipairs(workspace.BoxingRoom:GetChildren()) do
-        if d.Name == "Dew" and (not dewDone[d] or os.clock() - dewDone[d] > 8) then
-            dewDone[d] = os.clock()
-            network:FireServer("UpdateProperty", d, "CFrame", DEW_CF)
-            task.wait(.15)
-        end
-    end
-    for _ = 1, 4 do
-        if not doEmpacotador or not packOne() then break end
-    end
-    -- give the conveyor a moment to turn the boxes into pizzas, then pick them up
-    waitFor(3, function()
-        for _, t in ipairs(workspace:GetChildren()) do if isPizzaTool(t) then return true end end
-    end)
-    collectPizzas()
-end
-
-local function deliverOne(tool)
-    local house = tool.House.Value
-    local upgrade = house and house:FindFirstChild("CurrentUpgrade") and house.CurrentUpgrade.Value
-    local give = upgrade and upgrade:FindFirstChild("GivePizza")
-    local c, _, h = character()
-    if not give or not c then pizzaRetry[tool] = os.clock() + 15 return false end
-    if tool.Parent ~= c then h:EquipTool(tool) end
-    TP(CFrame.new(give.Position + Vector3.new(0, 3.2, 0)))
-    task.wait(.5)
-    local start = os.clock()
-    while doEntregador and owned(tool) and os.clock() - start < 8 do
-        local cc, rr = character()
-        if not cc then break end
-        if (rr.Position - give.Position).Magnitude > 8 then TP(CFrame.new(give.Position + Vector3.new(0, 3.2, 0))) end
-        if tool.Parent ~= cc then cc:FindFirstChildOfClass("Humanoid"):EquipTool(tool) end
-        for _, p in ipairs(cc:GetChildren()) do
-            if p:IsA("BasePart") then
-                firetouchinterest(p, give, 0)
-                task.wait()
-                firetouchinterest(p, give, 1)
-            end
-        end
-        task.wait(.15)
-    end
-    if owned(tool) then
-        pizzaRetry[tool] = os.clock() + 15
         return false
     end
-    Delivered += 1
-    return true
 end
 
-local function deliveryStep()
-    if not doEmpacotador then setJob("Delivery") end
-    takeFromBoxers()
-    local list = myPizzas()
-    local minimum = math.max(1, DeliverAt)
-    if #list < minimum and not (doEmpacotador and #list > 0 and not freePizza()) then return end
-    for _, tool in ipairs(list) do
-        if not doEntregador then break end
-        if owned(tool) and (pizzaRetry[tool] or 0) < os.clock() then deliverOne(tool) end
+function GetBoxing()
+    Pizza = workspace.BoxingRoom:FindFirstChild("Pizza")
+    if Pizza then
+        Pizza.Name = "Pizza1"
+        return Pizza
+    else
+        return false
     end
-    if doEmpacotador then TP(BOXER_CF) task.wait(.3) end
 end
 
-local function runStep(name, fn)
-    WorkBusy = true
-    local ok, err = pcall(fn)
-    WorkBusy = false
-    if not ok then warn("[" .. name .. "] " .. tostring(err)) end
-end
--- true while Boxer is on but no box was opened by hand yet
-local waitingForBox = false
-local function needManualBox()
-    local waiting = doEmpacotador and OpenName == nil
-    if waiting ~= waitingForBox then
-        waitingForBox = waiting
-        BoxerText = waiting and "Open 1 box" or "Boxer" -- shown by the GUI thread
-        if waiting then
-            print("[Boxer] open ONE box by hand to start")
-            if character() then TP(BOXER_CF) end
-        elseif OpenName then
-            print("[Boxer] got the remote: " .. tostring(OpenName))
+function GetBox()
+    for _,Box in pairs(workspace.AllBox:GetChildren()) do
+        if Box.Name == "BoxOpen" and not Box.Pizza.Value then
+            return Box
         end
     end
-    WorkBusy = waiting -- Cook must not pull you away while you open the box
-    return waiting
 end
--- ===== end Boxer + Delivery =====
 
+function GetPizza()
+    for _,Pizza in pairs(workspace.BoxingRoom:GetChildren()) do
+        if Pizza.Name == "Pizza" then
+            return Pizza
+        end
+    end
+end
 -- workspace.Customers.ChildAdded:Connect(function(c)
     -- Wait for the customer to be fully loaded
     -- repeat task.wait() until c:FindFirstChild("Humanoid") and c:FindFirstChild("HumanoidRootPart") and c:FindFirstChild("Head") and c.Head:FindFirstChild("Dialog") and c.Head.Dialog:FindFirstChild("Correct")
@@ -2139,8 +1866,7 @@ end
     -- end
 -- end)
 
-while Running do task.wait(.9)
-    if needManualBox() then continue end
+while Farm do task.wait(.9)
     if doCaixa then
 
         game:GetService("ReplicatedStorage"):WaitForChild("PlayerChannel"):FireServer("ChangeJob", "Cashier")
@@ -2175,7 +1901,7 @@ while Running do task.wait(.9)
                 end
 
             elseif v:FindFirstChild("Humanoid") and not v.Humanoid.Sit and AndarV or Teleport_LentoV then
-                TP(CFrame.new(47, 6, 88))
+                TP("Cashier", CFrame.new(47, 6, 88))
             end
         end
         if not withoutFloor then
@@ -2200,8 +1926,154 @@ while Running do task.wait(.9)
     -- end
 	-- task.spawn(function()
     -- end)
-    if doEmpacotador then runStep("Boxer", boxerStep) end
-    if doEntregador then runStep("Delivery", deliveryStep) end
+    if doEmpacotador then
+        local Count = 0
+        -- game:GetService("ReplicatedStorage"):WaitForChild("PlayerChannel"):FireServer("ChangeJob", "Boxer")
+        task.spawn(function()
+            -- for i,v in pairs(workspace:GetChildren()) do
+                -- if v:IsA("Tool") and v:FindFirstChild("House") then
+                    -- Count = Count + 1
+                -- end
+                -- if Count >= 10 then
+                    for i,v in pairs(workspace:GetChildren()) do
+                        if v:IsA("Tool") and v:FindFirstChild("House") then
+                            network:FireServer("AddPizzaToBackpack", v)
+                        end
+                    end
+                -- end
+            -- end
+        end)
+        task.spawn(function()
+            local dew = workspace.BoxingRoom:FindFirstChild("Dew")
+            if dew then
+                network:FireServer("UpdateProperty", dew, "CFrame", CFrame.new(63,4.9,-1,-1,0,0,0,1,0,0,0,-1))
+            end
+        end)
+        if workspace.Drawer:FindFirstChild("Pizza Slicer") then
+            workspace.Drawer["Pizza Slicer"].ClickDetector.Detector:FireServer()
+        elseif not root.Parent:FindFirstChild("Pizza Slicer") and game.Players.LocalPlayer.Backpack:FindFirstChild("Pizza Slicer") then
+            local Slicer = game.Players.LocalPlayer.Backpack:FindFirstChild("Pizza Slicer")
+            if Slicer then
+            game.Players.LocalPlayer.Character.Humanoid:EquipTool(Slicer)
+            task.wait(.05)
+            -- game.Players.LocalPlayer.Backpack:FindFirstChild("Pizza Slicer").Parent = root.Parent
+            end
+        end
+
+        -- send every full box to the conveyor, again each round until it is gone
+        for _,Box in pairs(workspace.AllBox:GetChildren()) do
+            if Box.Name == "BoxClosed" and Box:FindFirstChild("HasPizzaInside") and Box.HasPizzaInside.Value then
+                network:FireServer("UpdateProperty", Box, "Anchored", false)
+                network:FireServer("UpdateProperty", Box, "CFrame", CFrame.new(68.2,4.4,math.random(-3,-2),-1,0,0,0,1,0,0,0,-1))
+            end
+        end
+
+        if not workspace.AllBox:FindFirstChild("BoxOpen") then
+            for _,Box in pairs(workspace.AllBox:GetChildren()) do
+                if not OpenBoxRemote then break end -- waits until you opened one box by hand
+                if (root.Position-Vector3.new(62.74, 6.59, 9.48)).magnitude>9 then  TP(CFrame.new(62.74, 6.59, 9.48)) continue end
+                if Box:FindFirstChild("HasPizzaInside") and not Box.HasPizzaInside.Value then
+                    task.spawn(function() network:InvokeServer(OpenBoxRemote, Box) end)
+                end
+            end
+        else
+            local Pizza = GetPizza()
+            local Box = GetBox()
+        
+            if Pizza and Box then
+                if (root.Position-Vector3.new(62.74, 6.59, 9.48)).magnitude>9 then TP(CFrame.new(62.74, 6.59, 9.48)) continue end
+                network:FireServer("AssignPizzaToBox", Box, Pizza)
+                network:FireServer("SlicePizza", Box, math.random(10000,40081))
+                network:FireServer("CloseBox", Box)
+            end
+        end
+    end
+    
+    if doEntregador then
+
+        game:GetService("ReplicatedStorage"):WaitForChild("PlayerChannel"):FireServer("ChangeJob", "Delivery")
+
+        function Touch(hum, part)
+            local Touch_Part = part
+            local cf = Touch_Part.CFrame
+            local size = Touch_Part.Size
+            local tr = Touch_Part.Transparency
+            Touch_Part.Transparency = 0
+            Touch_Part.CanCollide = false
+            Touch_Part.Size = Vector3.new(0,0,0) 
+            Touch_Part.CFrame = hum.CFrame
+            task.wait()
+            Touch_Part.CFrame = cf
+            Touch_Part.CanCollide = false
+            Touch_Part.CFrame = CFrame.new(Vector3.new(0,-3,0))
+            Touch_Part.Size =  Vector3.new(0,0,0)
+            Touch_Part.Transparency = 0
+        end
+        
+        if not game.Players.LocalPlayer.Character:FindFirstChildOfClass("Tool") then
+
+            local pizzaGroups = {}
+
+            for i, v in pairs(game.Players.LocalPlayer.Backpack:GetChildren()) do
+                if v and v:FindFirstChild("House") then
+                    local houseId = tostring(v.House.Value)
+                    if not pizzaGroups[houseId] then
+                        pizzaGroups[houseId] = {}
+                    end
+                    table.insert(pizzaGroups[houseId], v)
+                end
+            end
+
+            for houseId, tools in pairs(pizzaGroups) do
+                local House = workspace.Houses[houseId]
+                local currentUpgrade = tostring(House.CurrentUpgrade.Value)
+                local GivePart = House[currentUpgrade].GivePizza
+                local Knob = House[currentUpgrade].Doors.FrontDoorMain.Door_Open.Knob
+            
+                for i, v in pairs(tools) do
+                    if v and v.Parent then
+                        local time = tick()
+                        root.CFrame = CFrame.new(Knob.Position)
+                        v.Parent = game.Players.LocalPlayer.Character
+                        task.wait()
+                    
+                        while v and v.Parent and v.Parent.Name == game.Players.LocalPlayer.Name do
+                            task.wait()
+                            if tick() - time > 6 then
+                                for i2, v2 in pairs(root.Parent:GetChildren()) do
+                                    if v2:IsA("Tool") then
+                                        root.Parent.Humanoid:UnequipTools(v2)
+                                        print("unequipped " .. v2.Name)
+                                    end
+                                end
+                                break
+                            end
+                            Touch(game.Players.LocalPlayer.Character:FindFirstChildOfClass("Part"), GivePart)
+                        end
+                    end
+                end
+            end
+
+        elseif game.Players.LocalPlayer.Character:FindFirstChildOfClass("Tool") then
+            while game.Players.LocalPlayer.Character:FindFirstChildOfClass("Tool") do task.wait()
+                for i,v in pairs(root.Parent:GetChildren()) do
+                    if v:IsA("Tool") then
+                        root.Parent.Humanoid:UnequipTools(v)
+                    end
+                end
+            end
+        end
+
+        for _,Players_Boxer in pairs(game.Teams["Delivery"]:GetPlayers()) do
+            if Players_Boxer.Name ~= game.Players.LocalPlayer.Name then
+                for _,Tools in pairs(Players_Boxer.Backpack:GetChildren()) do
+                    if Tools:FindFirstChild("House") then task.wait(.10)
+                        network:FireServer("AddPizzaToBackpack", Tools)
+                    end
+                end
+            end
+        end
+    end
 
     if doFornecedor then
 
