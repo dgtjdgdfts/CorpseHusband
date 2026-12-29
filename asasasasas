@@ -1780,6 +1780,26 @@ local pack_on = true
 
 -- Boxer: open ONE box by hand, the remote the game uses for it is saved here
 local OpenBoxRemote = nil
+-- which pizzas are worth the most: Neon first, then Golden, then everything else
+local PizzaRank = {Neon = 3, Golden = 2}
+local function getPizzaRanks()
+    local ranks = {}
+    local ok, list = pcall(function() return workspace.GameService.GetOrders:InvokeServer() end)
+    if ok and type(list) == "table" and type(list.AllOrders) == "table" then
+        for _, data in pairs(list.AllOrders) do
+            if typeof(data.Object) == "Instance" then
+                ranks[data.Object] = PizzaRank[data.OrderType] or 1
+            end
+        end
+    end
+    return ranks
+end
+
+local function sortByRank(tools, ranks)
+    table.sort(tools, function(a, b) return (ranks[a] or 1) > (ranks[b] or 1) end)
+    return tools
+end
+
 local giveBatch = {} -- the pizzas that are being handed over right now
 local deliverySeen = {}
 local emptySince = nil
@@ -2034,11 +2054,13 @@ while Farm do
             end
             if waiting == 0 and deliveryIsReady() then
                 giveStart = tick()
+                local ranks, tools = getPizzaRanks(), {}
                 for _,v in pairs(LocalPlayer.Backpack:GetChildren()) do
-                    if v:IsA("Tool") and v:FindFirstChild("House") then
-                        giveBatch[v] = true
-                        v.Parent = LocalPlayer.Character
-                    end
+                    if v:IsA("Tool") and v:FindFirstChild("House") then table.insert(tools, v) end
+                end
+                for _,v in ipairs(sortByRank(tools, ranks)) do -- Neon first, then Golden, then the rest
+                    giveBatch[v] = true
+                    v.Parent = LocalPlayer.Character
                 end
             end
         end
@@ -2104,7 +2126,19 @@ while Farm do
             end
         end
 
+        -- houses with Neon pizzas first, then Golden, then the rest
+        local ranks, houseOrder = getPizzaRanks(), {}
         for House, tools in pairs(pizzaGroups) do
+            sortByRank(tools, ranks)
+            table.insert(houseOrder, {House = House, tools = tools, rank = ranks[tools[1]] or 1})
+        end
+        table.sort(houseOrder, function(a, b)
+            if a.rank ~= b.rank then return a.rank > b.rank end
+            return #a.tools > #b.tools
+        end)
+
+        for _, entry in ipairs(houseOrder) do
+            local House, tools = entry.House, entry.tools
             if not doEntregador then break end
             local character = LocalPlayer.Character
             local humanoid = character and character:FindFirstChildOfClass("Humanoid")
@@ -2180,10 +2214,11 @@ while Farm do
         -- take everything the Boxer holds before starting the next run
         for pass = 1, 6 do
             local found = false
+            local takeRanks = getPizzaRanks()
             for _,BoxerName in pairs(BoxerAccounts) do
                 local Players_Boxer = Players:FindFirstChild(BoxerName)
                 if Players_Boxer and Players_Boxer ~= LocalPlayer and Players_Boxer.Character then
-                    for _,Tools in pairs(Players_Boxer.Character:GetChildren()) do
+                    for _,Tools in ipairs(sortByRank(Players_Boxer.Character:GetChildren(), takeRanks)) do
                         if not doEntregador then break end
                         if Tools:IsA("Tool") and Tools:FindFirstChild("House") then task.wait(.05)
                             found = true
