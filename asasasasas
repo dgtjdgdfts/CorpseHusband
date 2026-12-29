@@ -1780,9 +1780,47 @@ local pack_on = true
 
 -- Boxer: open ONE box by hand, the remote the game uses for it is saved here
 local OpenBoxRemote = nil
+local giveBatch = {} -- the pizzas that are being handed over right now
+local deliverySeen = {}
+local emptySince = nil
+local giveStart = 0
+
+-- true when somebody is on Delivery and none of your accounts carried pizzas for 3 seconds
+-- (an account whose number has not changed for 25 seconds counts as empty)
+local function deliveryIsReady()
+    local someoneDelivers, busy = false, false
+    for _, plr in pairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            if plr.Team and plr.Team.Name == "Delivery" then someoneDelivers = true end
+            if table.find(BoxerAccounts, plr.Name) then
+                local count = 0
+                for _, place in pairs({plr:FindFirstChild("Backpack") or false, plr.Character or false}) do
+                    if place then
+                        for _, v in pairs(place:GetChildren()) do
+                            if v:IsA("Tool") and v:FindFirstChild("House") then count += 1 end
+                        end
+                    end
+                end
+                local seen = deliverySeen[plr.Name]
+                if not seen or seen.count ~= count then
+                    seen = {count = count, since = tick()}
+                    deliverySeen[plr.Name] = seen
+                end
+                if count > 0 and tick() - seen.since < 25 then busy = true end
+            end
+        end
+    end
+    if busy or not someoneDelivers then
+        emptySince = nil
+        return false
+    end
+    emptySince = emptySince or tick()
+    return tick() - emptySince >= 3
+end
+
 local boxSentAt = setmetatable({}, {__mode = "k"}) -- when each full box was put on the conveyor
 
--- Your accounts that run Boxer. Delivery only takes pizzas from these names.
+-- Your accounts. Delivery only takes pizzas from these names, and Boxer waits until none of them carries pizzas.
 local BoxerAccounts = {"123456789t16", "54suzandemirel54", "1234lukman12345"}
 
 getgenv().__PizzaLearnOpen = function(name)
@@ -1944,10 +1982,14 @@ while Farm do
                     -- Count = Count + 1
                 -- end
                 -- if Count >= 10 then
+                    -- picking up a pizza makes the game drop everything else out of the hands, so
+                    -- finished pizzas stay on the floor during a hand-over (20 seconds at most)
+                    if next(giveBatch) == nil or tick() - giveStart > 20 then
                     for i,v in pairs(workspace:GetChildren()) do
                         if v:IsA("Tool") and v:FindFirstChild("House") then
                             network:FireServer("AddPizzaToBackpack", v)
                         end
+                    end
                     end
                 -- end
             -- end
@@ -1963,24 +2005,40 @@ while Farm do
         elseif not root.Parent:FindFirstChild("Pizza Slicer") and game.Players.LocalPlayer.Backpack:FindFirstChild("Pizza Slicer") then
             local Slicer = game.Players.LocalPlayer.Backpack:FindFirstChild("Pizza Slicer")
             if Slicer then
-            game.Players.LocalPlayer.Character.Humanoid:EquipTool(Slicer)
+            Slicer.Parent = LocalPlayer.Character -- EquipTool would put the held pizzas away
             task.wait(.05)
             -- game.Players.LocalPlayer.Backpack:FindFirstChild("Pizza Slicer").Parent = root.Parent
             end
         end
 
-        -- hold up to 10 pizzas: Delivery can only take pizzas the Boxer holds, not from the backpack
+        -- give Delivery ALL pizzas at once by holding them (it can't take them from the backpack)
+        -- pizzas boxed during the hand-over stay in the backpack until Delivery is empty again
         -- (skipped when Delivery runs on this same account)
         if not doEntregador then
-            local held = 0
+            local waiting = 0
+            -- a newly picked up pizza lands in the hand: put it away, it belongs to the next batch
             for _,v in pairs(LocalPlayer.Character:GetChildren()) do
-                if v:IsA("Tool") and v:FindFirstChild("House") then held += 1 end
+                if v:IsA("Tool") and v:FindFirstChild("House") and not giveBatch[v] then
+                    v.Parent = LocalPlayer.Backpack
+                end
             end
-            for _,v in pairs(LocalPlayer.Backpack:GetChildren()) do
-                if held >= 10 then break end
-                if v:IsA("Tool") and v:FindFirstChild("House") then
+            for v in pairs(giveBatch) do
+                if v.Parent == LocalPlayer.Backpack then
                     v.Parent = LocalPlayer.Character
-                    held += 1
+                    waiting += 1
+                elseif v.Parent == LocalPlayer.Character then
+                    waiting += 1
+                else
+                    giveBatch[v] = nil -- Delivery took it
+                end
+            end
+            if waiting == 0 and deliveryIsReady() then
+                giveStart = tick()
+                for _,v in pairs(LocalPlayer.Backpack:GetChildren()) do
+                    if v:IsA("Tool") and v:FindFirstChild("House") then
+                        giveBatch[v] = true
+                        v.Parent = LocalPlayer.Character
+                    end
                 end
             end
         end
@@ -2119,16 +2177,23 @@ while Farm do
             end
         end
 
-        for _,BoxerName in pairs(BoxerAccounts) do
-            local Players_Boxer = Players:FindFirstChild(BoxerName)
-            if Players_Boxer and Players_Boxer ~= LocalPlayer and Players_Boxer.Character then
-                for _,Tools in pairs(Players_Boxer.Character:GetChildren()) do
-                    if not doEntregador then break end
-                    if Tools:IsA("Tool") and Tools:FindFirstChild("House") then task.wait(.10)
-                        network:FireServer("AddPizzaToBackpack", Tools)
+        -- take everything the Boxer holds before starting the next run
+        for pass = 1, 6 do
+            local found = false
+            for _,BoxerName in pairs(BoxerAccounts) do
+                local Players_Boxer = Players:FindFirstChild(BoxerName)
+                if Players_Boxer and Players_Boxer ~= LocalPlayer and Players_Boxer.Character then
+                    for _,Tools in pairs(Players_Boxer.Character:GetChildren()) do
+                        if not doEntregador then break end
+                        if Tools:IsA("Tool") and Tools:FindFirstChild("House") then task.wait(.05)
+                            found = true
+                            network:FireServer("AddPizzaToBackpack", Tools)
+                        end
                     end
                 end
             end
+            if not found or not doEntregador then break end
+            task.wait(.4)
         end
     end
 
