@@ -1780,6 +1780,11 @@ local pack_on = true
 
 -- Boxer: open ONE box by hand, the remote the game uses for it is saved here
 local OpenBoxRemote = nil
+local boxSentAt = setmetatable({}, {__mode = "k"}) -- when each full box was put on the conveyor
+
+-- Your accounts that run Boxer. Delivery only takes pizzas from these names.
+local BoxerAccounts = {"123456789t16", "54suzandemirel54", "1234lukman12345"}
+
 getgenv().__PizzaLearnOpen = function(name)
     if OpenBoxRemote == nil then print("[Boxer] got the open box remote: " .. tostring(name)) end
     OpenBoxRemote = name
@@ -1866,7 +1871,11 @@ end
     -- end
 -- end)
 
-while Farm do task.wait(.9)
+while Farm do
+    -- same .9s wait as before, but switching Delivery on starts right away
+    local waitStart, deliveryWas = tick(), doEntregador
+    repeat task.wait() until tick() - waitStart >= .9 or (doEntregador and not deliveryWas)
+
     if doCaixa then
 
         game:GetService("ReplicatedStorage"):WaitForChild("PlayerChannel"):FireServer("ChangeJob", "Cashier")
@@ -1960,12 +1969,40 @@ while Farm do task.wait(.9)
             end
         end
 
-        -- send every full box to the conveyor, again each round until it is gone
+        -- hold up to 10 pizzas: Delivery can only take pizzas the Boxer holds, not from the backpack
+        -- (skipped when Delivery runs on this same account)
+        if not doEntregador then
+            local held = 0
+            for _,v in pairs(LocalPlayer.Character:GetChildren()) do
+                if v:IsA("Tool") and v:FindFirstChild("House") then held += 1 end
+            end
+            for _,v in pairs(LocalPlayer.Backpack:GetChildren()) do
+                if held >= 10 then break end
+                if v:IsA("Tool") and v:FindFirstChild("House") then
+                    v.Parent = LocalPlayer.Character
+                    held += 1
+                end
+            end
+        end
+
+        -- put one full box at a time on the conveyor, so they don't stack up and block each other
+        -- a box that is still there after 2.5 seconds is put on again
+        local beltSpot = Vector3.new(68.2, 4.4, -2.5)
+        local nextBox, beltBusy = nil, false
         for _,Box in pairs(workspace.AllBox:GetChildren()) do
             if Box.Name == "BoxClosed" and Box:FindFirstChild("HasPizzaInside") and Box.HasPizzaInside.Value then
-                network:FireServer("UpdateProperty", Box, "Anchored", false)
-                network:FireServer("UpdateProperty", Box, "CFrame", CFrame.new(68.2,4.4,math.random(-3,-2),-1,0,0,0,1,0,0,0,-1))
+                local sent = boxSentAt[Box]
+                if sent and tick() - sent < 2.5 then
+                    if (Box.Position - beltSpot).Magnitude < 5 then beltBusy = true end
+                elseif not nextBox or (sent or 0) < (boxSentAt[nextBox] or 0) then
+                    nextBox = Box
+                end
             end
+        end
+        if nextBox and not beltBusy then
+            boxSentAt[nextBox] = tick()
+            network:FireServer("UpdateProperty", nextBox, "Anchored", false)
+            network:FireServer("UpdateProperty", nextBox, "CFrame", CFrame.new(68.2,4.4,-2.5,-1,0,0,0,1,0,0,0,-1))
         end
 
         if not workspace.AllBox:FindFirstChild("BoxOpen") then
@@ -1993,81 +2030,101 @@ while Farm do task.wait(.9)
 
         game:GetService("ReplicatedStorage"):WaitForChild("PlayerChannel"):FireServer("ChangeJob", "Delivery")
 
-        function Touch(hum, part)
-            local Touch_Part = part
-            local cf = Touch_Part.CFrame
-            local size = Touch_Part.Size
-            local tr = Touch_Part.Transparency
-            Touch_Part.Transparency = 0
-            Touch_Part.CanCollide = false
-            Touch_Part.Size = Vector3.new(0,0,0) 
-            Touch_Part.CFrame = hum.CFrame
-            task.wait()
-            Touch_Part.CFrame = cf
-            Touch_Part.CanCollide = false
-            Touch_Part.CFrame = CFrame.new(Vector3.new(0,-3,0))
-            Touch_Part.Size =  Vector3.new(0,0,0)
-            Touch_Part.Transparency = 0
+        local function ownsPizza(tool)
+            return tool.Parent == LocalPlayer.Backpack or tool.Parent == LocalPlayer.Character
         end
-        
-        if not game.Players.LocalPlayer.Character:FindFirstChildOfClass("Tool") then
 
-            local pizzaGroups = {}
-
-            for i, v in pairs(game.Players.LocalPlayer.Backpack:GetChildren()) do
-                if v and v:FindFirstChild("House") then
-                    local houseId = tostring(v.House.Value)
-                    if not pizzaGroups[houseId] then
-                        pizzaGroups[houseId] = {}
-                    end
-                    table.insert(pizzaGroups[houseId], v)
+        -- one group per house, so every house needs only one teleport
+        local pizzaGroups = {}
+        for _, place in pairs({LocalPlayer.Backpack, LocalPlayer.Character}) do
+            for _, v in pairs(place:GetChildren()) do
+                if v:IsA("Tool") and v:FindFirstChild("House") and v.House.Value then
+                    local House = v.House.Value
+                    pizzaGroups[House] = pizzaGroups[House] or {}
+                    table.insert(pizzaGroups[House], v)
                 end
             end
+        end
 
-            for houseId, tools in pairs(pizzaGroups) do
-                local House = workspace.Houses[houseId]
-                local currentUpgrade = tostring(House.CurrentUpgrade.Value)
-                local GivePart = House[currentUpgrade].GivePizza
-                local Knob = House[currentUpgrade].Doors.FrontDoorMain.Door_Open.Knob
-            
-                for i, v in pairs(tools) do
-                    if v and v.Parent then
-                        local time = tick()
-                        root.CFrame = CFrame.new(Knob.Position)
-                        v.Parent = game.Players.LocalPlayer.Character
-                        task.wait()
-                    
-                        while v and v.Parent and v.Parent.Name == game.Players.LocalPlayer.Name do
-                            task.wait()
-                            if tick() - time > 6 then
-                                for i2, v2 in pairs(root.Parent:GetChildren()) do
-                                    if v2:IsA("Tool") then
-                                        root.Parent.Humanoid:UnequipTools(v2)
-                                        print("unequipped " .. v2.Name)
-                                    end
-                                end
-                                break
-                            end
-                            Touch(game.Players.LocalPlayer.Character:FindFirstChildOfClass("Part"), GivePart)
+        for House, tools in pairs(pizzaGroups) do
+            if not doEntregador then break end
+            local character = LocalPlayer.Character
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            local hrp = character and character:FindFirstChild("HumanoidRootPart")
+            local upgrade = House.CurrentUpgrade.Value
+
+            if humanoid and hrp and upgrade then
+                local GivePart = upgrade.GivePizza
+
+                -- older versions moved this part under the map, and the cutscene camera is placed from it:
+                -- put it back at the door
+                if GivePart.Position.Y < 0 or GivePart.Size.X < 1 then
+                    local shack = upgrade.Name == "Shack"
+                    GivePart.Size = shack and Vector3.new(7.4, .4, 1.8) or Vector3.new(7.6, .4, 3.8)
+                    GivePart.CFrame = upgrade.Doors.FrontDoorMain.DoorTouch.CFrame * CFrame.new(shack and -1.1 or -2, -3.83, 0) * CFrame.Angles(0, math.rad(-90), 0)
+                    GivePart.Transparency = 1
+                end
+
+                local Knob = upgrade.Doors.FrontDoorMain.Door_Open.Knob
+                local cameraWasFree = workspace.CurrentCamera.CameraType ~= Enum.CameraType.Scriptable
+                hrp.CFrame = CFrame.new(Knob.Position) -- only teleport for this house
+
+                -- 3 tries, a new try 5 seconds after the last pizza that went through
+                for try = 1, 3 do
+                    -- only this house's pizzas in the hands, otherwise the house refuses them
+                    humanoid:UnequipTools()
+                    local left = 0
+                    for _, v in pairs(tools) do
+                        if ownsPizza(v) then
+                            v.Parent = character
+                            left += 1
                         end
                     end
-                end
-            end
 
-        elseif game.Players.LocalPlayer.Character:FindFirstChildOfClass("Tool") then
-            while game.Players.LocalPlayer.Character:FindFirstChildOfClass("Tool") do task.wait()
-                for i,v in pairs(root.Parent:GetChildren()) do
-                    if v:IsA("Tool") then
-                        root.Parent.Humanoid:UnequipTools(v)
+                    local last = tick()
+                    while doEntregador and left > 0 and tick() - last < 5 and character.Parent do
+                        for _, part in pairs(character:GetChildren()) do
+                            if part:IsA("BasePart") then firetouchinterest(part, GivePart, 0) end
+                        end
+                        task.wait()
+                        for _, part in pairs(character:GetChildren()) do
+                            if part:IsA("BasePart") then firetouchinterest(part, GivePart, 1) end
+                        end
+                        task.wait(.1)
+
+                        local now = 0
+                        for _, v in pairs(tools) do
+                            if ownsPizza(v) then now += 1 end
+                        end
+                        if now < left then last = tick() end
+                        left = now
                     end
+                    if left == 0 or not doEntregador or not character.Parent then break end
+                end
+                humanoid:UnequipTools()
+
+                -- stay here until the cutscene is over: door closed again and camera given back
+                local waitStart, overSince = tick(), nil
+                while doEntregador and tick() - waitStart < 10 do
+                    local doorOpen = Knob.Parent and Knob.Transparency < 1
+                    local cameraBusy = cameraWasFree and workspace.CurrentCamera.CameraType == Enum.CameraType.Scriptable
+                    if doorOpen or cameraBusy then
+                        overSince = nil
+                    else
+                        overSince = overSince or tick()
+                        if tick() - overSince >= .6 then break end
+                    end
+                    task.wait()
                 end
             end
         end
 
-        for _,Players_Boxer in pairs(game.Teams["Delivery"]:GetPlayers()) do
-            if Players_Boxer.Name ~= game.Players.LocalPlayer.Name then
-                for _,Tools in pairs(Players_Boxer.Backpack:GetChildren()) do
-                    if Tools:FindFirstChild("House") then task.wait(.10)
+        for _,BoxerName in pairs(BoxerAccounts) do
+            local Players_Boxer = Players:FindFirstChild(BoxerName)
+            if Players_Boxer and Players_Boxer ~= LocalPlayer and Players_Boxer.Character then
+                for _,Tools in pairs(Players_Boxer.Character:GetChildren()) do
+                    if not doEntregador then break end
+                    if Tools:IsA("Tool") and Tools:FindFirstChild("House") then task.wait(.10)
                         network:FireServer("AddPizzaToBackpack", Tools)
                     end
                 end
